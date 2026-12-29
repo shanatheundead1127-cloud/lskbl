@@ -20,11 +20,13 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import re
+import ssl
 import sys
 import threading
 import time
 import traceback
 from typing import Any
+import urllib.error
 from urllib.parse import quote
 import urllib.request
 import webbrowser
@@ -292,22 +294,59 @@ def create_badge_icon(dot_color: tuple[int, int, int, int] | None = None) -> Ima
     return img.resize((64, 64), Image.Resampling.LANCZOS)
 
 
-def fetch_text(url: str, timeout: int) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Encoding": "gzip",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        encoding = (resp.headers.get("Content-Encoding") or "").lower()
-        if "gzip" in encoding:
-            raw = gzip.decompress(raw)
-        return raw.decode("utf-8", errors="replace")
+def _build_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    # OpenSSL 3.x 对未发送 close_notify 的代理/CDN 连接默认抛 UNEXPECTED_EOF_WHILE_READING
+    ignore_eof = getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    if ignore_eof:
+        ctx.options |= ignore_eof
+    return ctx
+
+
+def fetch_text(url: str, timeout: int, retries: int = 3) -> str:
+    ssl_ctx = _build_ssl_context()
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "gzip",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Connection": "close",
+    }
+
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            # 最后一次重试若本机开了系统代理，额外尝试直连兜底（避免代理节点波动误伤国内站）
+            if attempt == retries and urllib.request.getproxies():
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}),
+                    urllib.request.HTTPSHandler(context=ssl_ctx),
+                )
+            else:
+                opener = urllib.request.build_opener(
+                    urllib.request.HTTPSHandler(context=ssl_ctx),
+                )
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                encoding = (resp.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in encoding:
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            # 4xx 客户端错误无需重试，5xx 服务端错误短暂等待后重试
+            if exc.code < 500 or attempt >= retries:
+                raise
+            time.sleep(1.5 * attempt)
+        except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError) as exc:
+            last_exc = exc
+            if attempt >= retries:
+                raise
+            time.sleep(1.5 * attempt)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def parse_sitemap_news_urls(xml_text: str) -> list[str]:
@@ -679,9 +718,12 @@ class DeepSeekWatcher:
             try:
                 new_events = self._check_docs(timeout, sitemap_url, updates_url, keywords, now_iso)
                 state_dirty = True
+            except (urllib.error.URLError, ssl.SSLError, TimeoutError, OSError, RuntimeError) as exc:
+                errors.append(f"官方文档检查失败: {exc}")
+                logger.warning("官方文档检查失败: %s", exc)
             except Exception as exc:
                 errors.append(f"官方文档检查失败: {exc}")
-                logger.error("官方文档检查失败: %s\n%s", exc, traceback.format_exc())
+                logger.error("官方文档检查异常: %s\n%s", exc, traceback.format_exc())
 
             # 2. 检查官方服务状态页（独立容错）
             was_degraded = bool(self.state.get("service_degraded", False))
@@ -690,10 +732,14 @@ class DeepSeekWatcher:
                 state_dirty = True
                 if was_degraded and operational:
                     logger.info("DeepSeek 官方服务状态已恢复正常。")
+            except (urllib.error.URLError, ssl.SSLError, TimeoutError, OSError, RuntimeError) as exc:
+                self.service_status_text = "检查失败"
+                errors.append(f"官方状态页检查失败: {exc}")
+                logger.warning("官方状态页检查失败: %s", exc)
             except Exception as exc:
                 self.service_status_text = "检查失败"
                 errors.append(f"官方状态页检查失败: {exc}")
-                logger.error("官方状态页检查失败: %s\n%s", exc, traceback.format_exc())
+                logger.error("官方状态页检查异常: %s\n%s", exc, traceback.format_exc())
 
             if state_dirty:
                 self.state["last_success"] = now_iso
