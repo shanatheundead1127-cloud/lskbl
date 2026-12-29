@@ -1,10 +1,11 @@
 """
-DeepSeek 官方文档新模型/更新监听程序 (Windows 系统托盘常驻)
+DeepSeek 官方文档 & 服务状态监听程序 (Windows 系统托盘常驻)
 功能：
-  1. 定时静默轮询 DeepSeek 官方文档的 sitemap (/news/) 与更新日志 (/updates)
-  2. 检测到新公告或新模型更新时弹出 Windows 原生通知，点击直达官网页面
-  3. 连续检查失败或程序发生未捕获异常崩溃时弹窗报警并记录日志
-  4. 支持 Windows 开机自启动（HKCU 注册表，无需管理员权限）
+  1. 定时静默轮询 DeepSeek 官方文档的 sitemap (/news/) 与更新日志 (/updates) -> 弹窗【大的来了！】
+  2. 定时轮询 DeepSeek 官方状态页 (https://status.deepseek.com/) 检测服务故障 -> 弹窗【大的要来了？】
+  3. 本地脚本异常崩溃、解析失败、超时或 5xx 连续报错 -> 弹窗【什么来了？】并记录日志
+  4. 严格持久化去重（同一公告、同一服务故障、同一轮连续失败绝不重复刷屏）
+  5. 支持 Windows 开机自启动（HKCU 注册表，无需管理员权限）
 """
 
 from __future__ import annotations
@@ -53,11 +54,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "request_timeout_seconds": 15,
     "alert_after_consecutive_failures": 5,
     "update_title": "大的来了！",
-    "failure_title": "大的要来了？",
+    "status_issue_title": "大的要来了？",
+    "error_title": "什么来了？",
     "notify_on_startup": False,
     "keyword_filter": [],
     "sitemap_url": "https://api-docs.deepseek.com/zh-cn/sitemap.xml",
     "updates_url": "https://api-docs.deepseek.com/zh-cn/updates",
+    "status_url": "https://status.deepseek.com/",
 }
 
 USER_AGENT = (
@@ -213,34 +216,32 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
-def load_state() -> dict[str, Any]:
-    if not STATE_PATH.exists():
-        return {
-            "initialized": False,
-            "news_urls": {},
-            "updates": {},
-            "latest": None,
-            "failure_alert_sent": False,
-        }
-    try:
-        with STATE_PATH.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            data.setdefault("initialized", False)
-            data.setdefault("news_urls", {})
-            data.setdefault("updates", {})
-            data.setdefault("latest", None)
-            data.setdefault("failure_alert_sent", False)
-            return data
-    except Exception as exc:
-        logger.error("读取 state.json 失败，将重新初始化基线: %s", exc)
+def _empty_state() -> dict[str, Any]:
     return {
         "initialized": False,
         "news_urls": {},
         "updates": {},
         "latest": None,
+        "notified_incidents": {},
+        "service_degraded": False,
         "failure_alert_sent": False,
     }
+
+
+def load_state() -> dict[str, Any]:
+    if not STATE_PATH.exists():
+        return _empty_state()
+    try:
+        with STATE_PATH.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            defaults = _empty_state()
+            for k, v in defaults.items():
+                data.setdefault(k, v)
+            return data
+    except Exception as exc:
+        logger.error("读取 state.json 失败，将重新初始化基线: %s", exc)
+    return _empty_state()
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -281,7 +282,7 @@ def create_badge_icon(dot_color: tuple[int, int, int, int] | None = None) -> Ima
     ty = (size - th) / 2 - bbox[1] - 4
     draw.text((tx, ty), "DS", fill=(255, 255, 255, 255), font=font)
 
-    # 可选右上角状态圆点（绿色=有新动态，红色=连续异常）
+    # 可选右上角状态圆点（绿色=有新动态，橙色=官方服务异常，红色=本地监听报错）
     if dot_color is not None:
         r = 38
         cx, cy = size - 44, 44
@@ -377,6 +378,106 @@ def parse_updates_entries(html_text: str, updates_url: str) -> list[dict[str, st
     return entries
 
 
+def _normalize_status_incident(item: dict[str, Any]) -> dict[str, str]:
+    inc_id = str(item.get("change_id") or item.get("id") or "")
+    title = str(item.get("title") or item.get("name") or "DeepSeek 服务状态异常").strip()
+    status = str(item.get("status") or "").strip().lower()
+    inc_type = str(item.get("type") or "incident").strip().lower()
+    affected = item.get("affected_components") or item.get("components") or []
+    affected_names: list[str] = []
+    if isinstance(affected, list):
+        for comp in affected:
+            if isinstance(comp, dict) and comp.get("name"):
+                affected_names.append(str(comp["name"]).strip())
+            elif isinstance(comp, str) and comp.strip():
+                affected_names.append(comp.strip())
+    key = inc_id if inc_id else f"{inc_type}:{title}"
+    return {
+        "id": key,
+        "title": title,
+        "status": status,
+        "type": inc_type,
+        "affected": "、".join(affected_names[:3]),
+    }
+
+
+def parse_status_page(html_text: str) -> dict[str, Any]:
+    """
+    解析 https://status.deepseek.com/ (Flashduty Next.js RSC 页面) 的实时服务状态。
+    返回:
+      {
+        "operational": bool,
+        "active_incidents": list[dict[str, str]],
+        "components_count": int,
+      }
+    """
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)</script>', html_text, re.S)
+    if not chunks:
+        raise RuntimeError("状态页未找到 Next.js 数据块，页面结构可能已变化")
+
+    found_active_summary = False
+    components_count = 0
+    active_by_id: dict[str, dict[str, str]] = {}
+
+    resolved_statuses = {"resolved", "completed", "postmortem", "operational"}
+
+    for raw_chunk in chunks:
+        try:
+            decoded = json.loads(f'"{raw_chunk}"')
+        except Exception:
+            continue
+        for line in decoded.splitlines():
+            if ":" not in line:
+                continue
+            _, payload = line.split(":", 1)
+            if '"active_changes"' not in payload and '"initialCalendarData"' not in payload:
+                continue
+            try:
+                obj = json.loads(payload)
+            except Exception:
+                continue
+            props = obj[3] if isinstance(obj, list) and len(obj) > 3 and isinstance(obj[3], dict) else None
+            if not isinstance(props, dict):
+                continue
+
+            # 1. 主数据源：active_changes（实时进行中的服务异常/维护）
+            initial_data = props.get("initialData")
+            if isinstance(initial_data, dict) and "active_changes" in initial_data:
+                found_active_summary = True
+                page = initial_data.get("page")
+                if isinstance(page, dict) and isinstance(page.get("components"), list):
+                    components_count = len(page["components"])
+                active_changes = initial_data.get("active_changes")
+                if isinstance(active_changes, list):
+                    for item in active_changes:
+                        if not isinstance(item, dict):
+                            continue
+                        norm = _normalize_status_incident(item)
+                        if norm["status"] not in resolved_statuses:
+                            active_by_id[norm["id"]] = norm
+
+            # 2. 双保险：日历事件流中未 resolved 的进行中事件
+            cal_data = props.get("initialCalendarData")
+            if isinstance(cal_data, dict) and isinstance(cal_data.get("changes"), list):
+                for item in cal_data["changes"]:
+                    if not isinstance(item, dict):
+                        continue
+                    status = str(item.get("status") or "").strip().lower()
+                    if status and status not in resolved_statuses:
+                        norm = _normalize_status_incident(item)
+                        active_by_id.setdefault(norm["id"], norm)
+
+    if not found_active_summary:
+        raise RuntimeError("状态页未解析到 active_changes 字段，页面结构可能已变化")
+
+    active_list = list(active_by_id.values())
+    return {
+        "operational": len(active_list) == 0,
+        "active_incidents": active_list,
+        "components_count": components_count,
+    }
+
+
 def matches_keywords(text: str, keywords: list[str]) -> bool:
     if not keywords:
         return True
@@ -398,8 +499,9 @@ class DeepSeekWatcher:
         self.check_lock = threading.Lock()
 
         self.icon_normal = create_badge_icon(None)
-        self.icon_new = create_badge_icon((34, 197, 94, 255))
-        self.icon_error = create_badge_icon((239, 68, 68, 255))
+        self.icon_new = create_badge_icon((34, 197, 94, 255))       # 绿点：官方新模型/文档更新
+        self.icon_degraded = create_badge_icon((245, 158, 11, 255))  # 橙点：DeepSeek 服务状态异常
+        self.icon_error = create_badge_icon((239, 68, 68, 255))      # 红点：本地监听报错/超时
 
         # 落盘一份 icon.png 供 Windows Toast 通知使用
         try:
@@ -409,9 +511,11 @@ class DeepSeekWatcher:
 
         self.tray_icon: pystray.Icon | None = None
         self.status_text = "初始化中..."
+        self.service_status_text = "检查中"
         self.last_check_str = "尚未检查"
         self.consecutive_failures = 0
         self.failure_alert_sent = bool(self.state.get("failure_alert_sent", False))
+        self.service_degraded = bool(self.state.get("service_degraded", False))
         self.has_unread_update = False
 
     def _update_tray_visuals(self) -> None:
@@ -422,172 +526,207 @@ class DeepSeekWatcher:
                 self.tray_icon.icon = self.icon_error
             elif self.has_unread_update:
                 self.tray_icon.icon = self.icon_new
+            elif self.service_degraded:
+                self.tray_icon.icon = self.icon_degraded
             else:
                 self.tray_icon.icon = self.icon_normal
 
             latest = self.state.get("latest") or {}
             latest_title = latest.get("title") or "暂无"
-            tooltip = f"{APP_NAME}\n状态: {self.status_text}\n上次检查: {self.last_check_str}\n最新: {latest_title}"
+            tooltip = (
+                f"{APP_NAME}\n"
+                f"监听: {self.status_text} | 服务: {self.service_status_text}\n"
+                f"上次: {self.last_check_str}\n"
+                f"最新: {latest_title}"
+            )
             # Windows 托盘 Tooltip 最长 127 字符
             self.tray_icon.title = truncate(tooltip, 120)
             self.tray_icon.update_menu()
         except Exception as exc:
             logger.warning("刷新托盘状态失败: %s", exc)
 
-    def check_once(self, manual: bool = False) -> list[dict[str, str]]:
-        """执行一次完整的官方网页拉取与增量比对。"""
+    def _check_docs(self, timeout: int, sitemap_url: str, updates_url: str, keywords: list[str], now_iso: str) -> list[dict[str, str]]:
+        sitemap_xml = fetch_text(sitemap_url, timeout=timeout)
+        news_urls = parse_sitemap_news_urls(sitemap_xml)
+
+        updates_html = fetch_text(updates_url, timeout=timeout)
+        update_entries = parse_updates_entries(updates_html, updates_url)
+
+        known_news: dict[str, Any] = self.state.setdefault("news_urls", {})
+        known_updates: dict[str, Any] = self.state.setdefault("updates", {})
+
+        new_events: list[dict[str, str]] = []
+
+        if not self.state.get("initialized"):
+            for u in news_urls:
+                known_news[u] = {"first_seen": now_iso}
+            for entry in update_entries:
+                known_updates[entry["key"]] = {
+                    "date": entry["date"],
+                    "title": entry["title"],
+                    "url": entry["url"],
+                    "first_seen": now_iso,
+                }
+            if update_entries:
+                top = update_entries[0]
+                self.state["latest"] = {
+                    "title": f"{top['date']} {top['title']}".strip(),
+                    "url": top["url"],
+                }
+            self.state["initialized"] = True
+            logger.info(
+                "文档基线初始化完成：记录 %d 条新闻链接、%d 条更新日志。",
+                len(known_news),
+                len(known_updates),
+            )
+        else:
+            for u in news_urls:
+                if u not in known_news:
+                    title = fetch_news_title(u, timeout=timeout)
+                    known_news[u] = {"title": title, "first_seen": now_iso}
+                    if matches_keywords(f"{title} {u}", keywords):
+                        new_events.append(
+                            {
+                                "source": "官方新闻公告",
+                                "title": title,
+                                "url": u,
+                            }
+                        )
+
+            for entry in update_entries:
+                if entry["key"] not in known_updates:
+                    known_updates[entry["key"]] = {
+                        "date": entry["date"],
+                        "title": entry["title"],
+                        "url": entry["url"],
+                        "first_seen": now_iso,
+                    }
+                    display_title = (
+                        f"{entry['date']} {entry['title']}"
+                        if entry["date"]
+                        else entry["title"]
+                    )
+                    if matches_keywords(display_title, keywords):
+                        new_events.append(
+                            {
+                                "source": "官方更新日志",
+                                "title": display_title,
+                                "url": entry["url"],
+                            }
+                        )
+
+            if new_events:
+                self.state["latest"] = {
+                    "title": new_events[0]["title"],
+                    "url": new_events[0]["url"],
+                }
+            elif update_entries and not self.state.get("latest"):
+                top = update_entries[0]
+                self.state["latest"] = {
+                    "title": f"{top['date']} {top['title']}".strip(),
+                    "url": top["url"],
+                }
+
+        return new_events
+
+    def _check_status_page(self, timeout: int, status_url: str, now_iso: str) -> tuple[bool, list[dict[str, str]]]:
+        """检查 status.deepseek.com，返回 (是否正常, 本次新发现且未提醒过的故障列表)。"""
+        status_html = fetch_text(status_url, timeout=timeout)
+        parsed = parse_status_page(status_html)
+
+        notified: dict[str, Any] = self.state.setdefault("notified_incidents", {})
+        active_incidents: list[dict[str, str]] = parsed["active_incidents"]
+        new_incidents: list[dict[str, str]] = []
+
+        for inc in active_incidents:
+            if inc["id"] not in notified:
+                notified[inc["id"]] = {
+                    "title": inc["title"],
+                    "first_seen": now_iso,
+                }
+                new_incidents.append(inc)
+
+        # 控制已记录故障字典长度，避免多年后无限增长
+        if len(notified) > 200:
+            keys_to_keep = list(notified.keys())[-200:]
+            self.state["notified_incidents"] = {k: notified[k] for k in keys_to_keep}
+
+        self.service_degraded = not parsed["operational"]
+        self.state["service_degraded"] = self.service_degraded
+        self.service_status_text = "正常" if parsed["operational"] else f"异常 ({len(active_incidents)} 项)"
+
+        return parsed["operational"], new_incidents
+
+    def check_once(self, manual: bool = False) -> dict[str, Any]:
+        """执行一次完整的官方文档 + 官方服务状态拉取与增量比对。"""
         with self.check_lock:
             self.config = load_config()
             timeout = self.config["request_timeout_seconds"]
             sitemap_url = self.config["sitemap_url"]
             updates_url = self.config["updates_url"]
+            status_url = self.config["status_url"]
             keywords = self.config.get("keyword_filter") or []
 
             now_str = time.strftime("%H:%M:%S")
             now_iso = time.strftime("%Y-%m-%d %H:%M:%S")
 
+            new_events: list[dict[str, str]] = []
+            new_incidents: list[dict[str, str]] = []
+            errors: list[str] = []
+            state_dirty = False
+
+            # 1. 检查官方文档（独立容错，不被状态页波动阻断）
             try:
-                sitemap_xml = fetch_text(sitemap_url, timeout=timeout)
-                news_urls = parse_sitemap_news_urls(sitemap_xml)
-
-                updates_html = fetch_text(updates_url, timeout=timeout)
-                update_entries = parse_updates_entries(updates_html, updates_url)
-
-                known_news: dict[str, Any] = self.state.setdefault("news_urls", {})
-                known_updates: dict[str, Any] = self.state.setdefault("updates", {})
-
-                new_events: list[dict[str, str]] = []
-
-                if not self.state.get("initialized"):
-                    for u in news_urls:
-                        known_news[u] = {"first_seen": now_iso}
-                    for entry in update_entries:
-                        known_updates[entry["key"]] = {
-                            "date": entry["date"],
-                            "title": entry["title"],
-                            "url": entry["url"],
-                            "first_seen": now_iso,
-                        }
-                    if update_entries:
-                        top = update_entries[0]
-                        self.state["latest"] = {
-                            "title": f"{top['date']} {top['title']}".strip(),
-                            "url": top["url"],
-                        }
-                    self.state["initialized"] = True
-                    self.state["last_success"] = now_iso
-                    save_state(self.state)
-                    logger.info(
-                        "基线初始化完成：记录 %d 条新闻链接、%d 条更新日志。",
-                        len(known_news),
-                        len(known_updates),
-                    )
-                else:
-                    # 1. 检测新增新闻页
-                    for u in news_urls:
-                        if u not in known_news:
-                            title = fetch_news_title(u, timeout=timeout)
-                            known_news[u] = {"title": title, "first_seen": now_iso}
-                            if matches_keywords(f"{title} {u}", keywords):
-                                new_events.append(
-                                    {
-                                        "source": "官方新闻公告",
-                                        "title": title,
-                                        "url": u,
-                                    }
-                                )
-
-                    # 2. 检测新增更新日志条目
-                    for entry in update_entries:
-                        if entry["key"] not in known_updates:
-                            known_updates[entry["key"]] = {
-                                "date": entry["date"],
-                                "title": entry["title"],
-                                "url": entry["url"],
-                                "first_seen": now_iso,
-                            }
-                            display_title = (
-                                f"{entry['date']} {entry['title']}"
-                                if entry["date"]
-                                else entry["title"]
-                            )
-                            if matches_keywords(display_title, keywords):
-                                new_events.append(
-                                    {
-                                        "source": "官方更新日志",
-                                        "title": display_title,
-                                        "url": entry["url"],
-                                    }
-                                )
-
-                    if new_events:
-                        self.state["latest"] = {
-                            "title": new_events[0]["title"],
-                            "url": new_events[0]["url"],
-                        }
-                    elif update_entries and not self.state.get("latest"):
-                        top = update_entries[0]
-                        self.state["latest"] = {
-                            "title": f"{top['date']} {top['title']}".strip(),
-                            "url": top["url"],
-                        }
-
-                    self.state["last_success"] = now_iso
-                    save_state(self.state)
-
-                # 检查成功，处理从异常状态恢复
-                was_alerted = self.failure_alert_sent
-                self.consecutive_failures = 0
-                self.failure_alert_sent = False
-                if self.state.get("failure_alert_sent"):
-                    self.state["failure_alert_sent"] = False
-                    save_state(self.state)
-                self.last_check_str = now_str
-                self.status_text = "正常"
-
-                if was_alerted:
-                    logger.info("监听检查已恢复正常。")
-                    send_toast(
-                        title="DeepSeek 监听已恢复正常",
-                        msg="官方文档页面重新访问成功，继续后台监听。",
-                        sound=False,
-                        tray_fallback=self.tray_icon,
-                    )
-
-                if new_events:
-                    self.has_unread_update = True
-                    logger.info("发现 %d 条新动态: %s", len(new_events), new_events)
-                    self._notify_new_events(new_events)
-                elif manual:
-                    latest = (self.state.get("latest") or {}).get("title") or "无"
-                    send_toast(
-                        title="DeepSeek 暂无新动态",
-                        msg=f"刚刚检查完毕，当前最新：{latest}",
-                        launch_url=updates_url,
-                        sound=False,
-                        tray_fallback=self.tray_icon,
-                    )
-
-                self._update_tray_visuals()
-                return new_events
-
+                new_events = self._check_docs(timeout, sitemap_url, updates_url, keywords, now_iso)
+                state_dirty = True
             except Exception as exc:
-                self.consecutive_failures += 1
-                self.last_check_str = now_str
-                self.status_text = f"检查失败 (连续 {self.consecutive_failures} 次)"
-                logger.error(
-                    "第 %d 次连续检查失败: %s\n%s",
-                    self.consecutive_failures,
-                    exc,
-                    traceback.format_exc(),
-                )
+                errors.append(f"官方文档检查失败: {exc}")
+                logger.error("官方文档检查失败: %s\n%s", exc, traceback.format_exc())
 
+            # 2. 检查官方服务状态页（独立容错）
+            was_degraded = bool(self.state.get("service_degraded", False))
+            try:
+                operational, new_incidents = self._check_status_page(timeout, status_url, now_iso)
+                state_dirty = True
+                if was_degraded and operational:
+                    logger.info("DeepSeek 官方服务状态已恢复正常。")
+            except Exception as exc:
+                self.service_status_text = "检查失败"
+                errors.append(f"官方状态页检查失败: {exc}")
+                logger.error("官方状态页检查失败: %s\n%s", exc, traceback.format_exc())
+
+            if state_dirty:
+                self.state["last_success"] = now_iso
+                try:
+                    save_state(self.state)
+                except Exception as save_exc:
+                    errors.append(f"保存状态文件失败: {save_exc}")
+                    logger.error("保存 state.json 失败: %s", save_exc)
+
+            # 3. 触发业务通知（新模型更新 -> 大的来了！；服务状态异常 -> 大的要来了？）
+            if new_events:
+                self.has_unread_update = True
+                logger.info("发现 %d 条新文档动态: %s", len(new_events), new_events)
+                self._notify_new_events(new_events)
+
+            if new_incidents:
+                logger.info("发现 %d 条 DeepSeek 服务状态异常: %s", len(new_incidents), new_incidents)
+                self._notify_status_incidents(new_incidents, status_url)
+
+            # 4. 处理本地监听错误/超时/5xx/解析失败 -> 什么来了？
+            self.last_check_str = now_str
+            if errors:
+                self.consecutive_failures += 1
+                self.status_text = f"报错 (连续 {self.consecutive_failures} 次)"
+                err_summary = "；".join(errors)
                 threshold = self.config["alert_after_consecutive_failures"]
-                failure_title = self.config.get("failure_title") or "大的要来了？"
+                error_title = self.config.get("error_title") or "什么来了？"
+
                 if manual:
                     send_toast(
-                        title=failure_title,
-                        msg=f"手动检查失败：{exc}",
+                        title=error_title,
+                        msg=f"手动检查出错：{err_summary}",
+                        launch_url=LOG_PATH.as_uri(),
                         action_label="查看日志",
                         action_url=LOG_PATH.as_uri(),
                         long_duration=True,
@@ -600,10 +739,10 @@ class DeepSeekWatcher:
                     try:
                         save_state(self.state)
                     except Exception as save_exc:
-                        logger.warning("保存故障去重标记失败: %s", save_exc)
+                        logger.warning("保存报错去重标记失败: %s", save_exc)
                     send_toast(
-                        title=failure_title,
-                        msg=f"官方文档已连续 {self.consecutive_failures} 次访问失败（恢复前不会重复弹窗）：{exc}",
+                        title=error_title,
+                        msg=f"监听连续 {self.consecutive_failures} 次出错（恢复前不会重复弹窗）：{err_summary}",
                         launch_url=LOG_PATH.as_uri(),
                         action_label="查看日志",
                         action_url=LOG_PATH.as_uri(),
@@ -611,9 +750,45 @@ class DeepSeekWatcher:
                         sound=True,
                         tray_fallback=self.tray_icon,
                     )
+            else:
+                was_alerted = self.failure_alert_sent
+                self.consecutive_failures = 0
+                self.failure_alert_sent = False
+                if self.state.get("failure_alert_sent"):
+                    self.state["failure_alert_sent"] = False
+                    try:
+                        save_state(self.state)
+                    except Exception as save_exc:
+                        logger.warning("重置报错去重标记失败: %s", save_exc)
+                self.status_text = "正常"
 
-                self._update_tray_visuals()
-                return []
+                if was_alerted:
+                    logger.info("本地监听检查已恢复正常。")
+                    send_toast(
+                        title="DeepSeek 监听已恢复正常",
+                        msg="官方文档与状态页均已恢复访问，继续后台监听。",
+                        sound=False,
+                        tray_fallback=self.tray_icon,
+                    )
+
+                if manual and not new_events and not new_incidents:
+                    latest = (self.state.get("latest") or {}).get("title") or "无"
+                    send_toast(
+                        title="DeepSeek 暂无新动态",
+                        msg=f"服务状态：{self.service_status_text}｜最新文档：{latest}",
+                        launch_url=updates_url,
+                        sound=False,
+                        tray_fallback=self.tray_icon,
+                    )
+
+            self._update_tray_visuals()
+            return {
+                "status": self.status_text,
+                "service_status": self.service_status_text,
+                "new_events": new_events,
+                "new_incidents": new_incidents,
+                "errors": errors,
+            }
 
     def _notify_new_events(self, events: list[dict[str, str]]) -> None:
         alert_title = self.config.get("update_title") or "大的来了！"
@@ -640,6 +815,38 @@ class DeepSeekWatcher:
                 launch_url=primary["url"],
                 action_label="打开最新公告",
                 action_url=primary["url"],
+                long_duration=True,
+                sound=True,
+                tray_fallback=self.tray_icon,
+            )
+
+    def _notify_status_incidents(self, incidents: list[dict[str, str]], status_url: str) -> None:
+        status_title = self.config.get("status_issue_title") or "大的要来了？"
+        if len(incidents) == 1:
+            inc = incidents[0]
+            detail = inc["title"]
+            if inc.get("affected"):
+                detail += f"\n受影响：{inc['affected']}"
+            send_toast(
+                title=status_title,
+                msg=detail,
+                launch_url=status_url,
+                action_label="查看状态页",
+                action_url=status_url,
+                long_duration=True,
+                sound=True,
+                tray_fallback=self.tray_icon,
+            )
+        else:
+            lines = [f"• {i['title']}" for i in incidents[:3]]
+            if len(incidents) > 3:
+                lines.append(f"…等共 {len(incidents)} 项服务异常")
+            send_toast(
+                title=status_title,
+                msg="\n".join(lines),
+                launch_url=status_url,
+                action_label="查看状态页",
+                action_url=status_url,
                 long_duration=True,
                 sound=True,
                 tray_fallback=self.tray_icon,
@@ -685,6 +892,9 @@ class DeepSeekWatcher:
         self.has_unread_update = False
         self._update_tray_visuals()
         webbrowser.open(self.config["updates_url"])
+
+    def _on_open_status(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        webbrowser.open(self.config["status_url"])
 
     def _on_open_log(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         if not LOG_PATH.exists():
@@ -737,7 +947,7 @@ class DeepSeekWatcher:
     def _build_menu(self) -> pystray.Menu:
         return pystray.Menu(
             pystray.MenuItem(
-                lambda _: f"状态: {self.status_text} ({self.last_check_str})",
+                lambda _: f"监听: {self.status_text}｜服务: {self.service_status_text} ({self.last_check_str})",
                 None,
                 enabled=False,
             ),
@@ -749,6 +959,7 @@ class DeepSeekWatcher:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("立即检查", self._on_check_now, default=True),
             pystray.MenuItem("打开官方更新日志", self._on_open_updates),
+            pystray.MenuItem("打开官方状态页", self._on_open_status),
             pystray.MenuItem("查看运行日志", self._on_open_log),
             pystray.MenuItem("打开配置文件", self._on_open_config),
             pystray.Menu.SEPARATOR,
@@ -775,7 +986,7 @@ class DeepSeekWatcher:
             if self.config.get("notify_on_startup"):
                 send_toast(
                     title="DeepSeek 监听已启动",
-                    msg=f"后台每 {self.config['check_interval_seconds'] // 60} 分钟检查一次官方文档。",
+                    msg=f"后台每 {self.config['check_interval_seconds'] // 60} 分钟检查一次官方文档与状态页。",
                     sound=False,
                     tray_fallback=icon,
                 )
@@ -798,9 +1009,9 @@ def report_fatal_crash(exc: BaseException, tray_fallback: pystray.Icon | None = 
     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     logger.critical("监听程序发生未捕获崩溃:\n%s", tb)
     cfg = load_config()
-    failure_title = cfg.get("failure_title") or "大的要来了？"
+    error_title = cfg.get("error_title") or "什么来了？"
     send_toast(
-        title=failure_title,
+        title=error_title,
         msg=f"监听程序异常崩溃（{type(exc).__name__}: {exc}），请点击查看详细错误日志。",
         launch_url=LOG_PATH.as_uri(),
         action_label="查看崩溃日志",
@@ -842,7 +1053,7 @@ def acquire_single_instance_mutex():
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DeepSeek 官方文档新模型监听托盘程序")
+    parser = argparse.ArgumentParser(description="DeepSeek 官方文档与服务状态监听托盘程序")
     parser.add_argument("--enable-autostart", action="store_true", help="开启 Windows 开机自启动后退出")
     parser.add_argument("--disable-autostart", action="store_true", help="关闭 Windows 开机自启动后退出")
     parser.add_argument("--check-once", action="store_true", help="仅执行一次检查并打印结果后退出")
@@ -877,15 +1088,18 @@ def main() -> None:
 
     if args.check_once:
         watcher = DeepSeekWatcher()
-        events = watcher.check_once(manual=False)
+        res = watcher.check_once(manual=False)
         print(
             json.dumps(
                 {
-                    "status": watcher.status_text,
+                    "status": res["status"],
+                    "service_status": res["service_status"],
                     "latest": watcher.state.get("latest"),
                     "news_count": len(watcher.state.get("news_urls", {})),
                     "updates_count": len(watcher.state.get("updates", {})),
-                    "new_events": events,
+                    "new_events": res["new_events"],
+                    "new_incidents": res["new_incidents"],
+                    "errors": res["errors"],
                 },
                 ensure_ascii=False,
                 indent=2,
