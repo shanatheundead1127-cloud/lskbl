@@ -1,0 +1,11 @@
+{
+  "check_interval_seconds": 300,
+  "request_timeout_seconds": 15,
+  "alert_after_consecutive_failures": 5,
+  "update_title": "大的来了！",
+  "failure_title": "大的要来了？",
+  "notify_on_startup": false,
+  "keyword_filter": [],
+  "sitemap_url": "https://api-docs.deepseek.com/zh-cn/sitemap.xml",
+  "updates_url": "https://api-docs.deepseek.com/zh-cn/updates"
+}
