@@ -26,7 +26,7 @@
    * 命令行可选参数：
      * `python deepseek_watcher.pyw --enable-autostart`（开启开机自启动）
      * `python deepseek_watcher.pyw --disable-autostart`（关闭开机自启动）
-     * `python deepseek_watcher.pyw --check-once`（执行一次检查并输出结果）
+     * `python deepseek_watcher.pyw --check-once`（执行一次检查并输出结果。已有实例运行时返回退出码 2，请使用托盘的“立即检查”）
      * `python deepseek_watcher.pyw --test-notify`（发送一条测试弹窗）
 
 ## 自定义弹窗标题
